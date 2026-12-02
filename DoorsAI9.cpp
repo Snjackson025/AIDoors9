@@ -33,6 +33,9 @@
 #define _USE_MATH_DEFINES
 #endif
 
+#define VOICE_AGENT_IMPLEMENTATION
+#include "VoiceAgent/VoiceAgent.h"
+
 #include <iostream>
 #include <fstream>
 #include <ctime>
@@ -871,7 +874,8 @@ public:
 // CLI
 // ============================================================
 
-int main() {
+int main(int argc, char** argv) {
+    { int va = voice_agent::Main(argc, argv); if (va >= 0) return va; }
     AIDoorsNexus nexus;
     std::string line;
 
