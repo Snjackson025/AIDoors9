@@ -1,7 +1,7 @@
 #pragma once
-// VoiceAgent: two-way audio, spoken responses, and chat with other agents and
-// AI services, in one header. In exactly one .cpp file (usually the one with
-// main), write:
+// VoiceAgent: two-way audio, spoken responses, chat with other agents and AI
+// services, and a live face-to-face conversation mode, in one header.
+// In exactly one .cpp file (usually the one with main), write:
 //
 //     #define VOICE_AGENT_IMPLEMENTATION
 //     #include "VoiceAgent/VoiceAgent.h"
@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <sapi.h>
+#include <olectl.h>
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -25,15 +26,18 @@
 #endif
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <deque>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,6 +52,10 @@ namespace voice_agent {
 // ===== NetCompat.h =====
 // Minimal socket portability layer (Winsock on Windows, BSD sockets elsewhere).
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#endif
 #pragma comment(lib, "ws2_32.lib")
 typedef SOCKET socket_t;
 #define CV_INVALID_SOCKET INVALID_SOCKET
@@ -206,6 +214,8 @@ public:
     // or a line starting with "[ai error]".
     std::string Ask(const std::string& userText);
     void Reset();
+    // After an interruption, keep only what was actually heard of the last reply.
+    void MarkLastReplyCut(const std::string& heardPart);
 
     // Exposed for the self-test.
     static std::string JsonEscape(const std::string& s);
@@ -497,6 +507,10 @@ inline bool AgentLink::SendAll(socket_t s, const uint8_t* buf, size_t size) {
 // ===== AudioIO.inl =====
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#endif
 #pragma comment(lib, "winmm.lib")
 
 struct AudioIO::Impl {
@@ -525,7 +539,7 @@ struct AudioIO::Impl {
     }
 };
 
-inline static WAVEFORMATEX PcmFormat() {
+static WAVEFORMATEX PcmFormat() {
     WAVEFORMATEX fmt = {};
     fmt.wFormatTag = WAVE_FORMAT_PCM;
     fmt.nChannels = 1;
@@ -648,6 +662,10 @@ inline void AudioIO::Stop() { running = false; }
 // ===== Speech.inl =====
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#endif
 #pragma comment(lib, "sapi.lib")
 #pragma comment(lib, "ole32.lib")
 
@@ -853,7 +871,7 @@ inline std::string AIServiceAgent::BuildRequest() const {
     return j.str();
 }
 
-inline static void AppendUtf8(std::string& out, unsigned cp) {
+static void AppendUtf8(std::string& out, unsigned cp) {
     if (cp < 0x80) out += (char)cp;
     else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
     else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
@@ -936,6 +954,958 @@ inline std::string AIServiceAgent::Ask(const std::string& userText) {
     return reply;
 }
 
+inline void AIServiceAgent::MarkLastReplyCut(const std::string& heardPart) {
+    if (!history.empty() && history.back().first == "assistant")
+        history.back().second = heardPart + (heardPart.empty() ? "" : " ") + "[cut off]";
+}
+
+// ===== Persona.inl =====
+// ===== Persona.inl =====
+// Live, face-to-face conversation in the style of Nuance Labs' Emma:
+//  - full duplex: the agent keeps listening while it talks
+//  - backchannels ("mm-hm", "right") and nods while you speak
+//  - barge-in: start talking and it stops mid-sentence and listens
+//  - natural turn-taking timed on your pauses, with a "hmm" if it needs a moment
+//  - an animated face (your photo or a drawn one) that blinks, nods, breathes,
+//    and lip-syncs to its own voice
+// Audio, speech and the face window use Windows APIs; elsewhere the turn-taking
+// logic still builds and is covered by the self-test.
+
+// ---- Turn-taking: voice activity, backchannels, end of turn, barge-in ----
+
+struct ConversationTiming {
+    int endOfTurnMs = 650;          // silence that ends the user's turn
+    int backchannelGapMs = 240;     // a short breath mid-speech invites "mm-hm"
+    int backchannelMinTalkMs = 1600;
+    int backchannelCooldownMs = 4500;
+    int bargeInMs = 220;            // sustained speech over the agent's voice
+    int minUtteranceMs = 300;       // shorter bursts (a cough, a click) are ignored
+    double speechAboveNoiseDb = 12.0;
+    double bargeInExtraDb = 10.0;   // the agent's own voice leaks into the mic
+};
+
+class TurnTaker {
+public:
+    enum Event { kNone, kUserStarted, kBackchannel, kUserFinished, kBargeIn };
+
+    explicit TurnTaker(const ConversationTiming& t = ConversationTiming()) : timing(t) {}
+
+    // Feed one captured frame (any size, 16 kHz mono). Returns what happened.
+    Event Feed(const int16_t* s, size_t n, bool agentSpeaking) {
+        if (n == 0) return kNone;
+        double sum = 0;
+        for (size_t i = 0; i < n; ++i) sum += (double)s[i] * s[i];
+        double rms = std::sqrt(sum / n) / 32768.0;
+        level = 20.0 * std::log10(rms + 1e-9);
+        int ms = (int)(n * 1000 / AudioIO::kSampleRate);
+
+        // Track the noise floor: fall fast, rise slowly.
+        if (level < noise) noise = noise * 0.7 + level * 0.3;
+        else if (!talking) noise += 0.02 * ms / 20.0;
+        if (noise < -90) noise = -90;
+
+        bool loud = level > noise + timing.speechAboveNoiseDb && level > -55.0;
+
+        // While the agent talks, learn how loud its own voice is in the mic
+        // (speaker echo) so only the person talking over it counts.
+        if (agentSpeaking) {
+            if (agentMs < 400) echo = agentMs == 0 ? level : (std::max)(echo, level);
+            else if (level < echo) echo = echo * 0.95 + level * 0.05;
+            else if (onsetMs == 0) echo += 0.05;
+            agentMs += ms;
+        } else {
+            agentMs = 0;
+            echo = noise;
+        }
+        bool veryLoud = loud && agentMs >= 400 && level > echo + timing.bargeInExtraDb;
+
+        preRoll.insert(preRoll.end(), s, s + n);
+        size_t keep = AudioIO::kSampleRate * 3 / 10;  // 300 ms before speech starts
+        if (preRoll.size() > keep) preRoll.erase(preRoll.begin(), preRoll.end() - keep);
+
+        if (sinceBackchannel < 1000000) sinceBackchannel += ms;
+
+        if (!talking) {
+            if (agentSpeaking) {
+                onsetMs = veryLoud ? onsetMs + ms : 0;
+                if (onsetMs >= timing.bargeInMs) { BeginTurn(); return kBargeIn; }
+                return kNone;
+            }
+            onsetMs = loud ? onsetMs + ms : 0;
+            if (onsetMs >= 60) { BeginTurn(); return kUserStarted; }
+            return kNone;
+        }
+
+        utterance.insert(utterance.end(), s, s + n);
+        if (loud) {
+            talkMs += silentMs + ms;
+            silentMs = 0;
+            gapUsed = false;
+            return kNone;
+        }
+        silentMs += ms;
+        if (silentMs >= timing.endOfTurnMs) {
+            talking = false;
+            onsetMs = 0;
+            if (talkMs >= timing.minUtteranceMs) { finished = true; return kUserFinished; }
+            utterance.clear();
+            return kNone;
+        }
+        if (!gapUsed && silentMs >= timing.backchannelGapMs && talkMs >= timing.backchannelMinTalkMs &&
+            sinceBackchannel >= timing.backchannelCooldownMs && !agentSpeaking) {
+            gapUsed = true;
+            sinceBackchannel = 0;
+            return kBackchannel;
+        }
+        return kNone;
+    }
+
+    bool UserTalking() const { return talking; }
+    double LevelDb() const { return level; }
+    double NoiseDb() const { return noise; }
+
+    // The finished utterance (with a little audio from before it started).
+    std::vector<int16_t> TakeUtterance() {
+        std::vector<int16_t> out;
+        out.swap(utterance);
+        finished = false;
+        return out;
+    }
+
+private:
+    ConversationTiming timing;
+    double level = -90, noise = -60, echo = -60;
+    int agentMs = 0;
+    bool talking = false, finished = false, gapUsed = false;
+    int onsetMs = 0, talkMs = 0, silentMs = 0, sinceBackchannel = 1 << 20;
+    std::vector<int16_t> preRoll, utterance;
+
+    void BeginTurn() {
+        talking = true;
+        finished = false;
+        gapUsed = false;
+        talkMs = onsetMs;
+        silentMs = 0;
+        utterance = preRoll;
+    }
+};
+
+// SAPI viseme id (0-21) -> how open the mouth is, 0..1.
+inline float VisemeOpenness(int v) {
+    static const float open[22] = {0.0f, 0.9f, 1.0f, 0.8f, 0.65f, 0.5f, 0.4f, 0.35f, 0.7f, 0.85f, 0.7f,
+                                   0.9f, 0.5f, 0.4f, 0.45f, 0.2f, 0.3f, 0.3f, 0.15f, 0.3f, 0.4f, 0.0f};
+    return (v >= 0 && v < 22) ? open[v] : 0.0f;
+}
+
+// Writes 16 kHz mono 16-bit PCM as a .wav file.
+inline bool WriteWav(const std::string& path, const std::vector<int16_t>& pcm) {
+    std::ofstream f(path.c_str(), std::ios::binary);
+    if (!f) return false;
+    auto u32 = [&](uint32_t v) { f.put((char)(v & 255)); f.put((char)((v >> 8) & 255)); f.put((char)((v >> 16) & 255)); f.put((char)(v >> 24)); };
+    auto u16 = [&](uint16_t v) { f.put((char)(v & 255)); f.put((char)(v >> 8)); };
+    uint32_t bytes = (uint32_t)(pcm.size() * 2);
+    f.write("RIFF", 4); u32(36 + bytes); f.write("WAVE", 4);
+    f.write("fmt ", 4); u32(16); u16(1); u16(1); u32(AudioIO::kSampleRate); u32(AudioIO::kSampleRate * 2); u16(2); u16(16);
+    f.write("data", 4); u32(bytes);
+    for (int16_t s : pcm) u16((uint16_t)s);
+    return (bool)f;
+}
+
+// Pulls "text":"..." out of a speech-to-text response.
+inline std::string ExtractTranscript(const std::string& json) {
+    size_t key = json.find("\"text\"");
+    if (key == std::string::npos) return std::string();
+    // Reuse the chat parser by presenting the value as a "content" field.
+    std::string wrapped = "{\"message\":{\"content\"" + json.substr(key + 6);
+    std::string t = AIServiceAgent::ExtractReply(wrapped);
+    if (t.compare(0, 10, "[ai error]") == 0) return std::string();
+    size_t a = t.find_first_not_of(" \t\r\n"), b = t.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+}
+
+// Speech to text for one utterance: the AI service's transcription endpoint
+// (Whisper-style) when a key is set, else Windows speech recognition.
+inline std::string TranscribeUtterance(const std::vector<int16_t>& pcm) {
+    const std::string wav = "voice_agent_turn.wav";
+    if (!WriteWav(wav, pcm)) return std::string();
+    std::string text;
+
+    std::string key = Env("CALLVARS_AI_KEY", "");
+    std::string sttUrl = Env("CALLVARS_STT_URL", "");
+    if (sttUrl.empty()) {
+        std::string chat = Env("CALLVARS_AI_URL", "https://api.openai.com/v1/chat/completions");
+        size_t p = chat.find("/chat/completions");
+        if (p != std::string::npos) sttUrl = chat.substr(0, p) + "/audio/transcriptions";
+    }
+    if (!key.empty() && !sttUrl.empty()) {
+        std::string model = Env("CALLVARS_STT_MODEL", "whisper-1");
+#ifdef _WIN32
+        std::string cmd = "curl -s -S -X POST \"" + sttUrl + "\" -H \"Authorization: Bearer %CALLVARS_AI_KEY%\" "
+                          "-F \"file=@" + wav + "\" -F \"model=" + model + "\" 2>&1";
+#else
+        std::string cmd = "curl -s -S -X POST '" + sttUrl + "' -H \"Authorization: Bearer $CALLVARS_AI_KEY\" "
+                          "-F 'file=@" + wav + "' -F 'model=" + model + "' 2>&1";
+#endif
+        std::string response;
+        FILE* pipe = CV_POPEN(cmd.c_str(), "r");
+        if (pipe) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0) response.append(buf, n);
+            CV_PCLOSE(pipe);
+        }
+        text = ExtractTranscript(response);
+    }
+
+#ifdef _WIN32
+    if (text.empty()) {
+        // Windows speech recognition, reading the utterance from the .wav file.
+        HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ISpStream* stream = nullptr;
+        ISpRecognizer* rec = nullptr;
+        ISpRecoContext* ctx = nullptr;
+        ISpRecoGrammar* grammar = nullptr;
+        std::wstring wpath = Widen(wav);
+        ULONGLONG interest = SPFEI(SPEI_RECOGNITION) | SPFEI(SPEI_END_SR_STREAM);
+        bool ok = SUCCEEDED(CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_ISpStream, (void**)&stream)) &&
+                  SUCCEEDED(stream->BindToFile(wpath.c_str(), SPFM_OPEN_READONLY, nullptr, nullptr, SPFEI_ALL_EVENTS)) &&
+                  SUCCEEDED(CoCreateInstance(CLSID_SpInprocRecognizer, nullptr, CLSCTX_ALL, IID_ISpRecognizer, (void**)&rec)) &&
+                  SUCCEEDED(rec->SetInput(stream, TRUE)) &&
+                  SUCCEEDED(rec->CreateRecoContext(&ctx)) &&
+                  SUCCEEDED(ctx->SetNotifyWin32Event()) &&
+                  SUCCEEDED(ctx->SetInterest(interest, interest)) &&
+                  SUCCEEDED(ctx->CreateGrammar(0, &grammar)) &&
+                  SUCCEEDED(grammar->LoadDictation(nullptr, SPLO_STATIC)) &&
+                  SUCCEEDED(grammar->SetDictationState(SPRS_ACTIVE));
+        if (ok) {
+            bool done = false;
+            DWORD deadline = GetTickCount() + 15000;
+            while (!done && GetTickCount() < deadline) {
+                if (ctx->WaitForNotifyEvent(200) != S_OK) continue;
+                SPEVENT evt;
+                ULONG fetched = 0;
+                while (SUCCEEDED(ctx->GetEvents(1, &evt, &fetched)) && fetched == 1) {
+                    if (evt.eEventId == SPEI_RECOGNITION && evt.elParamType == SPET_LPARAM_IS_OBJECT) {
+                        LPWSTR t = nullptr;
+                        if (SUCCEEDED(((ISpRecoResult*)evt.lParam)->GetText(SP_GETWHOLEPHRASE, SP_GETWHOLEPHRASE, TRUE, &t, nullptr))) {
+                            if (!text.empty()) text += " ";
+                            text += Narrow(t);
+                            CoTaskMemFree(t);
+                        }
+                    }
+                    if (evt.eEventId == SPEI_END_SR_STREAM) done = true;
+                    FreeEvent(evt);
+                    fetched = 0;
+                }
+            }
+            grammar->SetDictationState(SPRS_INACTIVE);
+        }
+        if (grammar) grammar->Release();
+        if (ctx) ctx->Release();
+        if (rec) rec->Release();
+        if (stream) { stream->Close(); stream->Release(); }
+        if (SUCCEEDED(init)) CoUninitialize();
+    }
+#endif
+    std::remove(wav.c_str());
+    return text;
+}
+
+// ---- LiveVoice: speech that can be cut off, with lip-sync data ----
+
+class LiveVoice {
+public:
+    LiveVoice();
+    ~LiveVoice();
+    void Say(const std::string& text);         // replaces anything being said
+    void Backchannel(const std::string& text); // quiet, quick, only when silent
+    void Stop();                               // stop mid-word (barge-in)
+    bool Speaking() const { return speaking; }
+    float MouthOpen() const { return mouth; }
+    // How much of the last Say() was actually heard before Stop().
+    std::string SpokenSoFar();
+
+private:
+    std::atomic<bool> speaking{false};
+    std::atomic<float> mouth{0.0f};
+#ifdef _WIN32
+    struct Cmd { int kind; std::wstring text; };  // 0 say, 1 backchannel, 2 stop
+    std::thread worker;
+    std::mutex lock;
+    std::deque<Cmd> cmds;
+    HANDLE wake = nullptr;
+    bool quit = false;
+    std::string current;
+    std::atomic<size_t> spokenChars{0};
+    void Run();
+#else
+    std::string current;
+    std::chrono::steady_clock::time_point until;
+#endif
+};
+
+#ifdef _WIN32
+inline LiveVoice::LiveVoice() {
+    wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    worker = std::thread([this] { Run(); });
+}
+
+inline LiveVoice::~LiveVoice() {
+    { std::lock_guard<std::mutex> g(lock); quit = true; }
+    SetEvent(wake);
+    if (worker.joinable()) worker.join();
+    CloseHandle(wake);
+}
+
+inline void LiveVoice::Say(const std::string& text) {
+    std::lock_guard<std::mutex> g(lock);
+    current = text;
+    spokenChars = 0;
+    speaking = true;  // set now so the listener treats it as the agent's turn
+    cmds.push_back(Cmd{0, Widen(text)});
+    SetEvent(wake);
+}
+
+inline void LiveVoice::Backchannel(const std::string& text) {
+    std::lock_guard<std::mutex> g(lock);
+    cmds.push_back(Cmd{1, Widen(text)});
+    SetEvent(wake);
+}
+
+inline void LiveVoice::Stop() {
+    std::lock_guard<std::mutex> g(lock);
+    cmds.push_back(Cmd{2, std::wstring()});
+    SetEvent(wake);
+}
+
+inline std::string LiveVoice::SpokenSoFar() {
+    std::lock_guard<std::mutex> g(lock);
+    // spokenChars counts UTF-16 units; close enough for the ASCII the AI mostly says.
+    size_t n = spokenChars;
+    if (n >= current.size()) return current;
+    size_t cut = current.rfind(' ', n);
+    return current.substr(0, cut == std::string::npos ? n : cut);
+}
+
+inline void LiveVoice::Run() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ISpVoice* voice = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, (void**)&voice))) voice = nullptr;
+    HANDLE voiceEvent = nullptr;
+    if (voice) {
+        // Pick a voice by name, e.g. VOICE_AGENT_VOICE=David or Zira.
+        std::string want = Env("VOICE_AGENT_VOICE", "");
+        if (!want.empty()) {
+            ISpObjectTokenCategory* cat = nullptr;
+            IEnumSpObjectTokens* tokens = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL, IID_ISpObjectTokenCategory, (void**)&cat)) &&
+                SUCCEEDED(cat->SetId(SPCAT_VOICES, FALSE)) && SUCCEEDED(cat->EnumTokens(nullptr, nullptr, &tokens))) {
+                ISpObjectToken* tok = nullptr;
+                while (tokens->Next(1, &tok, nullptr) == S_OK) {
+                    LPWSTR desc = nullptr;
+                    bool match = false;
+                    if (SUCCEEDED(tok->GetStringValue(nullptr, &desc))) {
+                        match = Narrow(desc).find(want) != std::string::npos;
+                        CoTaskMemFree(desc);
+                    }
+                    if (match) { voice->SetVoice(tok); tok->Release(); break; }
+                    tok->Release();
+                }
+            }
+            if (tokens) tokens->Release();
+            if (cat) cat->Release();
+        }
+        ULONGLONG interest = SPFEI(SPEI_VISEME) | SPFEI(SPEI_WORD_BOUNDARY) | SPFEI(SPEI_END_INPUT_STREAM);
+        voice->SetInterest(interest, interest);
+        voice->SetNotifyWin32Event();
+        voiceEvent = voice->GetNotifyEventHandle();
+    }
+    bool replying = false;  // a full reply (not a backchannel) is in progress
+    for (;;) {
+        HANDLE handles[2] = {wake, voiceEvent};
+        WaitForMultipleObjects(voiceEvent ? 2 : 1, handles, FALSE, 30);
+        std::deque<Cmd> todo;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            if (quit) break;
+            todo.swap(cmds);
+        }
+        for (auto& c : todo) {
+            if (!voice) { if (c.kind == 0) std::wcout << L"[say] " << c.text << std::endl; continue; }
+            if (c.kind == 0) {
+                voice->SetVolume(100);
+                voice->Speak(c.text.c_str(), SPF_ASYNC | SPF_PURGEBEFORESPEAK | SPF_IS_NOT_XML, nullptr);
+                replying = true;
+            } else if (c.kind == 1) {
+                if (voice->WaitUntilDone(0) == S_FALSE) continue;  // never talk over itself
+                voice->SetVolume(55);
+                voice->Speak(c.text.c_str(), SPF_ASYNC | SPF_IS_NOT_XML, nullptr);
+            } else {
+                voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
+                replying = false;
+                mouth = 0.0f;
+            }
+        }
+        if (!voice) { speaking = false; continue; }
+        if (!todo.empty() && todo.back().kind == 0) replying = true;
+        SPEVENT evt;
+        ULONG fetched = 0;
+        while (SUCCEEDED(voice->GetEvents(1, &evt, &fetched)) && fetched == 1) {
+            if (evt.eEventId == SPEI_VISEME) mouth = VisemeOpenness((int)LOWORD(evt.lParam));
+            if (evt.eEventId == SPEI_WORD_BOUNDARY && replying) spokenChars = (size_t)evt.lParam + (size_t)evt.wParam;
+            if (evt.eEventId == SPEI_END_INPUT_STREAM) mouth = 0.0f;
+            FreeEvent(evt);
+            fetched = 0;
+        }
+        bool busy = voice->WaitUntilDone(0) == S_FALSE;  // S_OK once the queue is empty
+        if (!busy && replying) { replying = false; std::lock_guard<std::mutex> g(lock); spokenChars = current.size(); }
+        speaking = replying;
+        if (!busy) mouth = 0.0f;
+    }
+    if (voice) { voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr); voice->Release(); }
+    CoUninitialize();
+}
+#else
+inline LiveVoice::LiveVoice() {}
+inline LiveVoice::~LiveVoice() {}
+inline void LiveVoice::Say(const std::string& text) {
+    std::cout << "[say] " << text << std::endl;
+    current = text;
+}
+inline void LiveVoice::Backchannel(const std::string& text) { std::cout << "[" << text << "]" << std::endl; }
+inline void LiveVoice::Stop() {}
+inline std::string LiveVoice::SpokenSoFar() { return current; }
+#endif
+
+// ---- FaceWindow: an animated face that listens, thinks and talks ----
+
+enum class FaceMood { Idle, Listening, Thinking, Speaking };
+
+// Where the eyes, mouth and chin sit on the photo, as fractions of its width
+// and height. Read from face.ini next to the photo; defaults suit a centered,
+// front-on headshot.
+struct FaceLandmarks {
+    double eyeLx = 0.40, eyeLy = 0.40, eyeLrx = 0.05, eyeLry = 0.018;
+    double eyeRx = 0.60, eyeRy = 0.40, eyeRrx = 0.05, eyeRry = 0.018;
+    double mouthX = 0.50, mouthY = 0.62, mouthHalfWidth = 0.08;
+    double chinY = 0.74, jawHalfWidth = 0.18, jawDrop = 0.025;
+
+    void Load(const std::string& iniPath) {
+        std::ifstream f(iniPath.c_str());
+        std::string line;
+        std::map<std::string, double*> keys = {
+            {"eye_left_x", &eyeLx}, {"eye_left_y", &eyeLy}, {"eye_left_rx", &eyeLrx}, {"eye_left_ry", &eyeLry},
+            {"eye_right_x", &eyeRx}, {"eye_right_y", &eyeRy}, {"eye_right_rx", &eyeRrx}, {"eye_right_ry", &eyeRry},
+            {"mouth_x", &mouthX}, {"mouth_y", &mouthY}, {"mouth_half_width", &mouthHalfWidth},
+            {"chin_y", &chinY}, {"jaw_half_width", &jawHalfWidth}, {"jaw_drop", &jawDrop}};
+        while (std::getline(f, line)) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos || line[0] == '#' || line[0] == ';') continue;
+            std::string k = line.substr(0, eq);
+            k.erase(k.find_last_not_of(" \t") + 1);
+            auto it = keys.find(k);
+            if (it != keys.end()) *it->second = atof(line.c_str() + eq + 1);
+        }
+    }
+};
+
+class FaceWindow {
+public:
+    FaceWindow() {}
+    ~FaceWindow() { Close(); }
+    bool Open(const std::string& title, const std::string& imagePath, const FaceLandmarks& marks);
+    void Close();
+    void SetMood(FaceMood m) { mood = (int)m; }
+    void SetMouth(float open) { mouthTarget = open; }
+    void Nod() { nodStart = NowMs(); }
+    void SetCaption(const std::string& text) { std::lock_guard<std::mutex> g(captionLock); caption = text; }
+    bool IsOpen() const { return open; }
+
+private:
+    std::atomic<int> mood{0};
+    std::atomic<float> mouthTarget{0.0f};
+    std::atomic<long long> nodStart{-100000};
+    std::atomic<bool> open{false};
+    std::mutex captionLock;
+    std::string caption;
+    static long long NowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+#ifdef _WIN32
+    std::thread ui;
+    HWND hwnd = nullptr;
+    HBITMAP photo = nullptr;
+    int photoW = 0, photoH = 0;
+    FaceLandmarks lm;
+    float mouthNow = 0.0f;
+    long long nextBlink = 0, blinkStart = -100000;
+    std::wstring wtitle;
+    void Paint(HDC dc, int w, int h);
+    static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp);
+    static HBITMAP LoadPicture(const std::string& path, int& w, int& h);
+#endif
+};
+
+#ifdef _WIN32
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+
+inline HBITMAP FaceWindow::LoadPicture(const std::string& path, int& w, int& h) {
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) return nullptr;
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, data.size());
+    if (!mem) return nullptr;
+    memcpy(GlobalLock(mem), data.data(), data.size());
+    GlobalUnlock(mem);
+    IStream* stream = nullptr;
+    IPicture* pic = nullptr;
+    HBITMAP copy = nullptr;
+    if (SUCCEEDED(CreateStreamOnHGlobal(mem, TRUE, &stream)) &&
+        SUCCEEDED(OleLoadPicture(stream, (LONG)data.size(), FALSE, IID_IPicture, (void**)&pic))) {
+        OLE_HANDLE handle = 0;
+        if (SUCCEEDED(pic->get_Handle(&handle))) {
+            copy = (HBITMAP)CopyImage((HANDLE)(UINT_PTR)handle, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+            BITMAP bm;
+            if (copy && GetObject(copy, sizeof(bm), &bm)) { w = bm.bmWidth; h = bm.bmHeight; }
+        }
+        pic->Release();
+    } else if (!stream) {
+        GlobalFree(mem);
+    }
+    if (stream) stream->Release();
+    return copy;
+}
+
+inline bool FaceWindow::Open(const std::string& title, const std::string& imagePath, const FaceLandmarks& marks) {
+    if (open) return true;
+    lm = marks;
+    wtitle = Widen(title);
+    std::atomic<int> ready{0};
+    ui = std::thread([this, imagePath, &ready] {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        photo = LoadPicture(imagePath, photoW, photoH);
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = Proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"VoiceAgentFace";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        int ww = 480, wh = photo && photoW ? (int)(480.0 * photoH / photoW) + 60 : 600;
+        hwnd = CreateWindowExW(0, L"VoiceAgentFace", wtitle.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               CW_USEDEFAULT, CW_USEDEFAULT, ww + 16, wh + 39, nullptr, nullptr, wc.hInstance, this);
+        open = hwnd != nullptr;
+        ready = 1;
+        if (!hwnd) return;
+        SetTimer(hwnd, 1, 33, nullptr);
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        open = false;
+        if (photo) DeleteObject(photo);
+        photo = nullptr;
+        CoUninitialize();
+    });
+    while (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return open;
+}
+
+inline void FaceWindow::Close() {
+    if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    if (ui.joinable()) ui.join();
+    hwnd = nullptr;
+}
+
+inline LRESULT CALLBACK FaceWindow::Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    FaceWindow* self = (FaceWindow*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (m) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+        break;
+    case WM_TIMER:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC buf = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(buf, bmp);
+        if (self) self->Paint(buf, rc.right, rc.bottom);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, buf, 0, 0, SRCCOPY);
+        SelectObject(buf, old);
+        DeleteObject(bmp);
+        DeleteDC(buf);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+inline void FaceWindow::Paint(HDC dc, int w, int h) {
+    long long now = NowMs();
+    RECT all = {0, 0, w, h};
+    HBRUSH bg = CreateSolidBrush(RGB(232, 232, 236));
+    FillRect(dc, &all, bg);
+    DeleteObject(bg);
+
+    // Motion: breathing, a nod when acknowledging, a slight lean while listening,
+    // a small upward glance while thinking.
+    double t = now / 1000.0;
+    double breathe = std::sin(t * 2.0 * 3.14159 / 4.2) * 2.0;
+    double nodT = (now - nodStart) / 450.0;
+    double nod = (nodT >= 0 && nodT < 1) ? std::sin(nodT * 3.14159) * 9.0 : 0.0;
+    int m = mood;
+    double lean = m == (int)FaceMood::Listening ? 4.0 : 0.0;
+    double think = m == (int)FaceMood::Thinking ? -4.0 + std::sin(t * 3.0) * 1.5 : 0.0;
+    mouthNow += (mouthTarget - mouthNow) * 0.45f;
+    if (m != (int)FaceMood::Speaking && mouthTarget < 0.01f) mouthNow *= 0.6f;
+
+    if (now >= nextBlink) { blinkStart = now; nextBlink = now + 2500 + (rand() % 3500); }
+    double bt = (now - blinkStart) / 150.0;
+    double lid = (bt >= 0 && bt < 2) ? (bt < 1 ? bt : 2 - bt) : 0.0;  // 0 open .. 1 closed
+
+    int faceH = h - 60;
+    if (photo && photoW > 0) {
+        double scale = (std::min)((double)w / photoW, (double)faceH / photoH);
+        int dw = (int)(photoW * scale), dh = (int)(photoH * scale);
+        int ox = (w - dw) / 2 + (int)lean, oy = (faceH - dh) / 2 + (int)(breathe + nod + think);
+        HDC src = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(src, photo);
+        SetStretchBltMode(dc, HALFTONE);
+        StretchBlt(dc, ox, oy, dw, dh, src, 0, 0, photoW, photoH, SRCCOPY);
+
+        // Lip sync: drop the jaw and show the inside of the mouth.
+        int drop = (int)(lm.jawDrop * photoH * mouthNow);
+        if (drop > 0) {
+            int jx0 = (int)((lm.mouthX - lm.jawHalfWidth) * photoW), jx1 = (int)((lm.mouthX + lm.jawHalfWidth) * photoW);
+            int my = (int)(lm.mouthY * photoH), cy = (int)(lm.chinY * photoH);
+            int feather = (int)(0.06 * photoH);
+            HRGN clip = CreateEllipticRgn(ox + (int)(jx0 * scale), oy + (int)((my - (cy - my) * 0.4) * scale),
+                                          ox + (int)(jx1 * scale), oy + (int)((cy + feather) * scale));
+            SelectClipRgn(dc, clip);
+            // Lips and chin move down together; the cheeks above the mouth stretch to
+            // fill the gap, and the strip below the chin squeezes to meet the neck.
+            int gap = (std::max)(drop, (int)(0.012 * photoH));
+            StretchBlt(dc, ox + (int)(jx0 * scale), oy + (int)((my - gap) * scale), (int)((jx1 - jx0) * scale), (int)((gap + drop) * scale),
+                       src, jx0, my - gap, jx1 - jx0, gap, SRCCOPY);
+            StretchBlt(dc, ox + (int)(jx0 * scale), oy + (int)((my + drop) * scale), (int)((jx1 - jx0) * scale), (int)((cy - my) * scale),
+                       src, jx0, my, jx1 - jx0, cy - my, SRCCOPY);
+            StretchBlt(dc, ox + (int)(jx0 * scale), oy + (int)((cy + drop) * scale), (int)((jx1 - jx0) * scale), (int)((feather - drop) * scale),
+                       src, jx0, cy, jx1 - jx0, feather, SRCCOPY);
+            SelectClipRgn(dc, nullptr);
+            DeleteObject(clip);
+
+            // The open mouth: flat along the upper lip, rounded down to the lower lip.
+            double hw = lm.mouthHalfWidth * (0.78 - 0.12 * mouthNow);
+            double mx0 = (lm.mouthX - hw) * photoW, mx1 = (lm.mouthX + hw) * photoW;
+            POINT pts[42];
+            for (int i = 0; i <= 20; ++i) {
+                double t = i / 20.0, x = mx0 + (mx1 - mx0) * t, bulge = std::sin(t * 3.14159);
+                pts[i].x = ox + (int)(x * scale);
+                pts[i].y = oy + (int)((my - drop * 0.12 * bulge) * scale);
+                pts[41 - i].x = pts[i].x;
+                pts[41 - i].y = oy + (int)((my + drop * 1.05 * std::pow(bulge, 0.8)) * scale);
+            }
+            HBRUSH inside = CreateSolidBrush(RGB(52, 20, 22));
+            HGDIOBJ ob = SelectObject(dc, inside);
+            HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+            Polygon(dc, pts, 42);
+            if (mouthNow > 0.45f) {  // upper teeth on open vowels
+                POINT tp[26];
+                for (int i = 0; i < 13; ++i) {
+                    double t = (i + 4) / 20.0, x = mx0 + (mx1 - mx0) * t, bulge = std::sin(t * 3.14159);
+                    tp[i].x = ox + (int)(x * scale);
+                    tp[i].y = oy + (int)((my - drop * 0.12 * bulge) * scale);
+                    tp[25 - i].x = tp[i].x;
+                    tp[25 - i].y = oy + (int)((my + drop * 0.28 * bulge) * scale);
+                }
+                HBRUSH teeth = CreateSolidBrush(RGB(222, 216, 205));
+                SelectObject(dc, teeth);
+                Polygon(dc, tp, 26);
+                SelectObject(dc, inside);
+                DeleteObject(teeth);
+            }
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(inside);
+        }
+
+        // Blinks: the skin just above each eye slides down over it.
+        if (lid > 0.02) {
+            struct Eye { double x, y, rx, ry; } eyes[2] = {
+                {lm.eyeLx, lm.eyeLy, lm.eyeLrx, lm.eyeLry}, {lm.eyeRx, lm.eyeRy, lm.eyeRrx, lm.eyeRry}};
+            for (auto& e : eyes) {
+                int sx0 = (int)((e.x - e.rx) * photoW), sx1 = (int)((e.x + e.rx) * photoW);
+                int sy0 = (int)((e.y - e.ry * 1.15) * photoH), sy1 = (int)((e.y + e.ry * 1.15) * photoH);
+                int k = (std::max)(4, (int)((sy1 - sy0) * 0.3));
+                int ex0 = ox + (int)(sx0 * scale), ex1 = ox + (int)(sx1 * scale);
+                int ey0 = oy + (int)(sy0 * scale), ey1 = oy + (int)(sy1 * scale);
+                int bottom = ey0 + (int)((ey1 - ey0) * lid);
+                HRGN eyeRgn = CreateEllipticRgn(ex0, ey0, ex1, ey1);
+                SelectClipRgn(dc, eyeRgn);
+                if (bottom > ey0) StretchBlt(dc, ex0, ey0, ex1 - ex0, bottom - ey0, src, sx0, sy0 - k, sx1 - sx0, k, SRCCOPY);
+                HPEN lash = CreatePen(PS_SOLID, 2, RGB(25, 15, 12));
+                HGDIOBJ op = SelectObject(dc, lash);
+                MoveToEx(dc, ex0, bottom, nullptr);
+                LineTo(dc, ex1, bottom);
+                SelectObject(dc, op);
+                DeleteObject(lash);
+                SelectClipRgn(dc, nullptr);
+                DeleteObject(eyeRgn);
+            }
+        }
+        SelectObject(src, old);
+        DeleteDC(src);
+    } else {
+        // No photo: a simple drawn face with the same behavior.
+        int cx = w / 2 + (int)lean, cy = faceH / 2 + (int)(breathe + nod + think), r = (std::min)(w, faceH) / 3;
+        HBRUSH skin = CreateSolidBrush(RGB(141, 85, 60));
+        HGDIOBJ ob = SelectObject(dc, skin);
+        Ellipse(dc, cx - r, cy - (int)(r * 1.2), cx + r, cy + (int)(r * 1.2));
+        HBRUSH white = CreateSolidBrush(RGB(245, 245, 240));
+        HBRUSH dark = CreateSolidBrush(RGB(30, 20, 18));
+        for (int side = -1; side <= 1; side += 2) {
+            int ex = cx + side * r * 2 / 5, ey = cy - r / 4, er = r / 7;
+            int open = (int)(er * (1.0 - lid));
+            SelectObject(dc, white);
+            Ellipse(dc, ex - er, ey - open, ex + er, ey + open + 1);
+            SelectObject(dc, dark);
+            if (open > 2) Ellipse(dc, ex - er / 2, ey - er / 2 + (m == (int)FaceMood::Thinking ? -er / 3 : 0), ex + er / 2, ey + er / 2 + (m == (int)FaceMood::Thinking ? -er / 3 : 0));
+        }
+        int mw = r / 2, mh = 2 + (int)(r / 3 * mouthNow);
+        SelectObject(dc, dark);
+        Ellipse(dc, cx - mw, cy + r / 2 - mh / 2, cx + mw, cy + r / 2 + mh / 2 + 2);
+        SelectObject(dc, ob);
+        DeleteObject(skin);
+        DeleteObject(white);
+        DeleteObject(dark);
+    }
+
+    // Status and caption under the face.
+    const wchar_t* status = m == (int)FaceMood::Listening ? L"Listening" : m == (int)FaceMood::Thinking ? L"Thinking"
+                          : m == (int)FaceMood::Speaking ? L"Speaking" : L"Say something";
+    COLORREF dot = m == (int)FaceMood::Listening ? RGB(46, 160, 90) : m == (int)FaceMood::Thinking ? RGB(230, 160, 40)
+                 : m == (int)FaceMood::Speaking ? RGB(70, 120, 230) : RGB(150, 150, 150);
+    HBRUSH db = CreateSolidBrush(dot);
+    HGDIOBJ ob = SelectObject(dc, db);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, 14, h - 44, 26, h - 32);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(db);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(40, 40, 48));
+    TextOutW(dc, 34, h - 46, status, (int)wcslen(status));
+    std::wstring cap;
+    { std::lock_guard<std::mutex> g(captionLock); cap = Widen(caption); }
+    RECT capRect = {14, h - 28, w - 14, h - 4};
+    DrawTextW(dc, cap.c_str(), (int)cap.size(), &capRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+#else
+inline bool FaceWindow::Open(const std::string&, const std::string&, const FaceLandmarks&) { return false; }
+inline void FaceWindow::Close() {}
+#endif
+
+// ---- LiveConversation: puts it all together ----
+
+class LiveConversation {
+public:
+    LiveConversation(const std::string& name, AgentConsole::Responder responder)
+        : name(name), responder(responder), ai(PersonaPrompt(name)) {}
+
+    static std::string PersonaPrompt(const std::string& name) {
+        return "You are " + name + ", an AI talking with someone face to face on a live voice call. "
+               "Talk like a warm, quick, curious person in conversation: short turns of one to three sentences, "
+               "contractions, plain words. React to what they just said before you answer, and ask a natural "
+               "follow-up when it fits. Match their energy, and use light humor when the moment allows. Everything "
+               "you write is spoken aloud, so never use lists, markdown, emojis or stage directions. If a line of "
+               "yours ends with [cut off], they interrupted you: don't repeat it, just follow where they went. "
+               "You are an AI, and you say so plainly if asked.";
+    }
+
+    // Runs until Enter is pressed or the person says goodbye.
+    int Run();
+
+private:
+    std::string name;
+    AgentConsole::Responder responder;
+    AIServiceAgent ai;
+    LiveVoice voice;
+    FaceWindow face;
+    AudioIO audio;
+    TurnTaker turns;
+    std::mutex lock;
+    std::condition_variable cv;
+    std::deque<TurnTaker::Event> events;
+    std::atomic<int> generation{0};
+    std::atomic<bool> done{false};
+    std::string carryOver;  // words from a turn the person kept talking through
+    std::mutex thinkLock;   // one answer at a time
+
+    std::string Think(const std::string& heard);
+    void HandleTurn(std::vector<int16_t> pcm, int gen);
+};
+
+inline std::string LiveConversation::Think(const std::string& heard) {
+    std::lock_guard<std::mutex> g(thinkLock);
+    if (responder) {
+        std::string own = responder(heard);
+        if (!own.empty()) return own;
+    }
+    if (!ai.Configured()) return "I heard you say: " + heard + ". Set CALLVARS_AI_KEY and I can really talk.";
+    std::string r = ai.Ask(heard);
+    if (r.compare(0, 10, "[ai error]") == 0) return "Sorry, my connection hiccupped. Could you say that again?";
+    return r;
+}
+
+inline void LiveConversation::HandleTurn(std::vector<int16_t> pcm, int gen) {
+    face.SetMood(FaceMood::Thinking);
+    std::string heard = TranscribeUtterance(pcm);
+    if (gen != generation) { std::lock_guard<std::mutex> g(lock); carryOver += (carryOver.empty() ? "" : " ") + heard; return; }
+    {
+        std::lock_guard<std::mutex> g(lock);
+        if (!carryOver.empty()) { heard = carryOver + " " + heard; carryOver.clear(); }
+    }
+    if (heard.empty()) { face.SetMood(FaceMood::Idle); return; }
+    std::cout << "You: " << heard << std::endl;
+    face.SetCaption("You: " + heard);
+
+    std::string lower = heard;
+    for (auto& c : lower) c = (char)tolower((unsigned char)c);
+    bool bye = lower.find("goodbye") != std::string::npos || lower == "bye" || lower == "bye." ||
+               lower.find("talk to you later") != std::string::npos;
+
+    // If the answer takes a moment, fill the silence like a person would.
+    std::atomic<bool> answered{false};
+    std::thread filler([&] {
+        for (int i = 0; i < 24 && !answered; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        static const char* fills[] = {"Hmm,", "Let me think.", "Mm, okay,", "Good question."};
+        if (!answered && gen == generation && !turns.UserTalking()) voice.Backchannel(fills[rand() % 4]);
+    });
+    std::string reply = Think(heard);
+    answered = true;
+    filler.join();
+
+    if (gen != generation) {  // they started talking again; let the reply go
+        std::lock_guard<std::mutex> g(lock);
+        carryOver = heard;
+        return;
+    }
+    std::cout << name << ": " << reply << std::endl;
+    face.SetCaption(reply);
+    face.SetMood(FaceMood::Speaking);
+    voice.Say(reply);
+    if (bye) {
+        for (int i = 0; i < 200 && voice.Speaking(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        done = true;
+        cv.notify_all();
+    }
+}
+
+inline int LiveConversation::Run() {
+    std::string facePath = Env("VOICE_AGENT_FACE", "");
+    if (facePath.empty()) {
+        const char* tries[] = {"VoiceAgent/face.jpg", "face.jpg", "VoiceAgent/face.bmp", "face.bmp"};
+        for (const char* p : tries) { std::ifstream f(p); if (f) { facePath = p; break; } }
+    }
+    FaceLandmarks marks;
+    if (!facePath.empty()) {
+        std::string ini = facePath.substr(0, facePath.find_last_of("/\\") + 1) + "face.ini";
+        if (facePath.find_last_of("/\\") == std::string::npos) ini = "face.ini";
+        marks.Load(ini);
+    }
+    face.Open(name, facePath, marks);
+
+    bool micOk = audio.Start([this](const int16_t* s, size_t n) {
+        TurnTaker::Event e;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            e = turns.Feed(s, n, voice.Speaking());
+            if (e != TurnTaker::kNone) events.push_back(e);
+        }
+        if (e != TurnTaker::kNone) cv.notify_all();
+    });
+    if (!micOk) {
+        std::cout << "No microphone found, so live conversation can't start." << std::endl;
+        face.Close();
+        return 1;
+    }
+    std::cout << "\nLive conversation with " << name << ". Just talk; interrupt any time. "
+                 "Press Enter to end." << std::endl;
+    std::string hello = "Hey, I'm " + name + ". What's on your mind?";
+    face.SetCaption(hello);
+    face.SetMood(FaceMood::Speaking);
+    voice.Say(hello);
+
+    std::thread enter([this] { std::string l; std::getline(std::cin, l); done = true; cv.notify_all(); });
+    enter.detach();
+
+    std::vector<std::thread> workers;
+    bool wasSpeaking = true;
+    while (!done) {
+        TurnTaker::Event e = TurnTaker::kNone;
+        std::vector<int16_t> pcm;
+        {
+            std::unique_lock<std::mutex> g(lock);
+            cv.wait_for(g, std::chrono::milliseconds(40), [this] { return done || !events.empty(); });
+            if (!events.empty()) {
+                e = events.front();
+                events.pop_front();
+                if (e == TurnTaker::kUserFinished) pcm = turns.TakeUtterance();
+            }
+        }
+        face.SetMouth(voice.MouthOpen());
+        bool speakingNow = voice.Speaking();
+        if (wasSpeaking && !speakingNow && !turns.UserTalking()) face.SetMood(FaceMood::Idle);
+        wasSpeaking = speakingNow;
+        switch (e) {
+        case TurnTaker::kUserStarted:
+            ++generation;  // anything still being thought about is now stale
+            face.SetMood(FaceMood::Listening);
+            break;
+        case TurnTaker::kBargeIn: {
+            ++generation;
+            std::string heardPart = voice.SpokenSoFar();
+            voice.Stop();
+            ai.MarkLastReplyCut(heardPart);
+            face.SetMood(FaceMood::Listening);
+            face.Nod();
+            break;
+        }
+        case TurnTaker::kBackchannel: {
+            static const char* bc[] = {"mm-hm", "yeah", "right", "mhm", "okay", "oh"};
+            voice.Backchannel(bc[rand() % 6]);
+            face.Nod();
+            break;
+        }
+        case TurnTaker::kUserFinished: {
+            int gen = generation;
+            face.Nod();
+            workers.emplace_back([this, pcm, gen] { HandleTurn(pcm, gen); });
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    audio.Stop();
+    voice.Stop();
+    for (auto& w : workers) if (w.joinable()) w.join();
+    face.Close();
+    std::cout << "Conversation ended." << std::endl;
+    return 0;
+}
+
+
 // ===== AgentConsole.inl =====
 
 inline AgentConsole::AgentConsole(const std::string& name)
@@ -1008,6 +1978,7 @@ inline void AgentConsole::PrintHelp() {
         "  /talk             speak one phrase; it's sent as a message\n"
         "  /ask              speak a question; you hear this agent's answer\n"
         "  /voice            start or stop the live two-way voice line\n"
+        "  /live             face-to-face conversation: talk, interrupt, it listens and answers\n"
         "  /auto on|off      answer messages addressed to this agent\n"
         "  /speak on|off     read incoming messages out loud\n"
         "  /connect host:port  join another agent\n"
@@ -1026,6 +1997,11 @@ inline void AgentConsole::RunConsole() {
         else if (line == "/help") PrintHelp();
         else if (line == "/peers") std::cout << link.PeerCount() << " agent(s) connected" << std::endl;
         else if (line == "/voice") ToggleVoiceLine();
+        else if (line == "/live") {
+            if (voiceLine) ToggleVoiceLine();
+            LiveConversation live(link.Name(), responder);
+            live.Run();
+        }
         else if (line == "/auto on" || line == "/auto off") {
             autoReply = (line == "/auto on");
             std::cout << "Auto-reply " << (autoReply ? "on" : "off") << std::endl;
@@ -1131,6 +2107,58 @@ inline int RunSelfTest() {
     b.Shutdown();
     a.Shutdown();
 
+    // Turn-taking on synthetic audio: room noise, speech with a short breath,
+    // then a pause that ends the turn.
+    {
+        auto frames = [](double amp, int ms, unsigned seed) {
+            std::vector<int16_t> v((size_t)AudioIO::kSampleRate * ms / 1000);
+            for (size_t i = 0; i < v.size(); ++i) {
+                seed = seed * 1103515245u + 12345u;
+                double noise = ((int)((seed >> 16) & 0x7fff) - 16384) / 16384.0 * 60.0;
+                v[i] = (int16_t)(amp * std::sin(i * 2 * 3.14159 * 180 / AudioIO::kSampleRate) + noise);
+            }
+            return v;
+        };
+        auto run = [&](TurnTaker& tt, const std::vector<int16_t>& pcm, bool agentSpeaking, std::vector<int>& seen) {
+            for (size_t i = 0; i + AudioIO::kFrameSamples <= pcm.size(); i += AudioIO::kFrameSamples) {
+                int e = tt.Feed(&pcm[i], AudioIO::kFrameSamples, agentSpeaking);
+                if (e != TurnTaker::kNone) seen.push_back(e);
+            }
+        };
+        TurnTaker tt;
+        std::vector<int> seen;
+        run(tt, frames(0, 1000, 1), false, seen);
+        run(tt, frames(6000, 2000, 2), false, seen);
+        run(tt, frames(0, 300, 3), false, seen);
+        run(tt, frames(6000, 900, 4), false, seen);
+        run(tt, frames(0, 900, 5), false, seen);
+        std::vector<int> want = {TurnTaker::kUserStarted, TurnTaker::kBackchannel, TurnTaker::kUserFinished};
+        Check(seen == want, "hears a turn, says mm-hm at the pause, answers at the end");
+        std::vector<int16_t> utt = tt.TakeUtterance();
+        Check(utt.size() > (size_t)AudioIO::kSampleRate * 3, "keeps the whole utterance");
+
+        TurnTaker quiet;
+        seen.clear();
+        run(quiet, frames(0, 800, 6), false, seen);
+        run(quiet, frames(6000, 140, 7), false, seen);
+        run(quiet, frames(0, 900, 8), false, seen);
+        Check(seen.size() == 1 && seen[0] == TurnTaker::kUserStarted, "ignores a cough");
+
+        TurnTaker barge;
+        seen.clear();
+        run(barge, frames(0, 800, 9), false, seen);
+        run(barge, frames(900, 1500, 10), true, seen);   // its own voice leaking into the mic
+        Check(seen.empty(), "doesn't interrupt itself");
+        run(barge, frames(9000, 400, 11), true, seen);   // the person talks over it
+        Check(!seen.empty() && seen[0] == TurnTaker::kBargeIn, "stops when the person cuts in");
+    }
+    Check(VisemeOpenness(2) > 0.9f && VisemeOpenness(21) == 0.0f, "lip-sync shapes");
+    Check(ExtractTranscript("{\"text\":\" Hello there. \"}") == "Hello there.", "parse speech-to-text reply");
+    {
+        AIServiceAgent agent("sys");
+        agent.MarkLastReplyCut("ignored");  // nothing to mark yet; must not crash
+    }
+
     bool pass = selftest_detail::Failures() == 0;
     std::cout << "Voice agent self-test: " << (pass ? "PASS" : "FAIL") << std::endl;
     return pass ? 0 : 1;
@@ -1138,19 +2166,22 @@ inline int RunSelfTest() {
 
 // Call first thing in main(). Returns -1 when no voice-agent flag was given,
 // so the program carries on as before; otherwise returns the exit code.
-//   --agent NAME [--listen PORT] [--connect HOST:PORT ...]
+//   --agent NAME [--listen PORT] [--connect HOST:PORT ...] [--live]
 //   --agent-selftest
 inline int Main(int argc, char** argv, AgentConsole::Responder responder = AgentConsole::Responder()) {
     if (argc < 2) return -1;
     std::string first = argv[1];
     if (first == "--agent-selftest") return RunSelfTest();
     if (first != "--agent") return -1;
-    if (argc < 3) { std::cout << "Usage: --agent NAME [--listen PORT] [--connect HOST:PORT]" << std::endl; return 1; }
+    if (argc < 3) { std::cout << "Usage: --agent NAME [--listen PORT] [--connect HOST:PORT] [--live]" << std::endl; return 1; }
 
     AgentConsole agent(argv[2]);
     if (responder) agent.SetResponder(responder);
+    bool live = false;
+    for (int i = 3; i < argc; ++i) if (std::string(argv[i]) == "--live") live = true;
     for (int i = 3; i + 1 < argc; i += 2) {
         std::string flag = argv[i], value = argv[i + 1];
+        if (flag == "--live") { --i; continue; }
         if (flag == "--listen") {
             int port = atoi(value.c_str());
             if (!agent.Listen((uint16_t)port)) { std::cout << "Could not listen on port " << port << std::endl; return 1; }
@@ -1163,6 +2194,10 @@ inline int Main(int argc, char** argv, AgentConsole::Responder responder = Agent
                 return 1;
             }
         }
+    }
+    if (live) {
+        LiveConversation conversation(argv[2], responder);
+        return conversation.Run();
     }
     agent.RunConsole();
     return 0;
