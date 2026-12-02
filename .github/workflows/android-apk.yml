@@ -1,0 +1,39 @@
+name: Android APK
+
+on:
+  push:
+    branches: [ android-app, master ]
+    paths: [ 'android/**', '.github/workflows/android-apk.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build APK
+        run: gradle -p android assembleDebug --no-daemon --stacktrace
+      - name: Rename
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk AIDoors9.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AIDoors9-apk
+          path: AIDoors9.apk
+      - name: Publish the APK as a download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: AIDoors9 for Android
+          prerelease: true
+          files: AIDoors9.apk
+          body: Latest Android build. Install AIDoors9.apk on your phone (allow installs from this source when asked).
