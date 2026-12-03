@@ -9,6 +9,9 @@
 // and call voice_agent::Main(argc, argv) first thing in main(). See README.md.
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX  // keep std::min/std::max usable
+#endif
 // winsock2.h must come before windows.h; include this header before <windows.h>.
 #include <winsock2.h>
 #include <ws2tcpip.h>
