@@ -8,6 +8,7 @@ in one header (`VoiceAgent.h`).
 ```
 <program>.exe --agent Alpha --listen 5050
 <program>.exe --agent Beta --connect 127.0.0.1:5050
+<program>.exe --agent Emma --live
 <program>.exe --agent-selftest
 ```
 
@@ -21,8 +22,25 @@ Without these flags the program runs exactly as before.
 | `/talk` | speak a phrase; it's sent as a message |
 | `/ask` | speak a question; hear the agent's spoken answer |
 | `/voice` | start or stop the live two-way voice line |
+| `/live` | face-to-face conversation (below) |
 | `/auto on\|off`, `/speak on\|off` | auto-answer, read messages aloud |
 | `/connect host:port`, `/peers`, `/quit` | |
+
+## Live conversation (`--live` or `/live`)
+
+A face-to-face conversation in the style of Nuance Labs' Emma:
+
+- **Full duplex** — it keeps listening while it talks.
+- **Backchannels** — while you talk it nods and says "mm-hm", "right", "yeah" at your natural pauses.
+- **Barge-in** — start talking over it and it stops mid-sentence, remembers what you actually heard, and follows your lead.
+- **Natural turn-taking** — it answers when you pause (about 0.65 s), ignores coughs, and fills a slow answer with "hmm".
+- **Animated face** — a window shows a face that breathes, blinks, nods, glances up while thinking, and lip-syncs to its own voice. Put a headshot at `VoiceAgent/face.jpg` (or set `VOICE_AGENT_FACE`), with `face.ini` beside it marking the eyes, mouth and chin as fractions of the photo's size. With no photo it draws a simple face.
+- Press Enter, or say "goodbye", to end.
+
+Tips: headphones keep its voice out of the mic. `VOICE_AGENT_VOICE=David` (or any installed
+Windows voice name) picks the voice. Speech-to-text uses the AI service's `/audio/transcriptions`
+endpoint (Whisper) when `CALLVARS_AI_KEY` is set (`CALLVARS_STT_URL`, `CALLVARS_STT_MODEL` to override),
+and Windows speech recognition otherwise.
 
 ## AI service
 
