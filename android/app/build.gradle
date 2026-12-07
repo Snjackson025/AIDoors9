@@ -19,7 +19,7 @@ android {
         applicationId 'com.snjackson.aidoors9'
         minSdk 26
         targetSdk 34
-        versionCode 1
+        versionCode 2
         versionName '3.5'
         externalNativeBuild {
             cmake { cppFlags '-std=c++17' }
