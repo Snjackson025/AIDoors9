@@ -21,6 +21,20 @@ grep -q "ACTIVE DOORS" /tmp/aidoors9_check_run.log
 grep -q "test1" /tmp/aidoors9_check_run.log
 grep -q "test2" /tmp/aidoors9_check_run.log
 
+# --- Best-position regression test (Dec 7, 2026 fix) ---
+# updateGlobalBest used to set the fitness by CAS but never store the
+# position, so the status line always showed Pos [0.00, 0.00] while Best
+# improved. A converged swarm legitimately sits at 0, so the failure is
+# specifically: position exactly 0,0 while the fitness is NOT 0.
+status_line=$(grep "Best:" /tmp/aidoors9_check_run.log | head -1)
+best_value=$(printf '%s' "$status_line" | sed -n 's/.*Best: *\([0-9.]*\).*/\1/p')
+pos_value=$(printf '%s' "$status_line" | sed -n 's/.*Pos: \[\([^]]*\)\.\.\..*/\1/p')
+if [ "$pos_value" = "0.00, 0.00" ] && [ "$best_value" != "0.000000" ]; then
+  echo "FAIL: best position was never stored (Pos $pos_value with Best $best_value)"
+  exit 1
+fi
+echo "Best-position check: PASS (Best $best_value at [$pos_value])"
+
 echo "AIDoors9 check: PASS"
 
 # --- Doorkeeper character: run 1 remembers, run 2 recalls ---
