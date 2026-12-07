@@ -36,3 +36,9 @@ jobs:
         if (-not ($output -match "AIDoors Hardened Core")) { throw "Missing banner in output" }
         if (-not ($output -match "ACTIVE DOORS")) { throw "Missing ACTIVE DOORS in output" }
         if (-not ($output -match "smoke")) { throw "Missing door 'smoke' in output" }
+        # Regression gate (Dec 7, 2026): the best position must be stored
+        # with the best fitness. A converged swarm legitimately sits at
+        # 0, so the failure is specifically position exactly 0,0 while
+        # the fitness is NOT 0.
+        $badBest = $output | Where-Object { $_ -match "Pos: \[0\.00, 0\.00" -and $_ -notmatch "Best:\s+0\.000000" }
+        if ($badBest) { throw "Best position was never stored (Pos 0,0 with nonzero fitness): $badBest" }
