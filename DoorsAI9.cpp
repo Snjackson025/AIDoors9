@@ -306,10 +306,11 @@ static_assert(sizeof(Particle) == CACHE_LINE * 4, "Particle spans cache lines");
 class PSOEngine {
     std::vector<Particle> swarm;
 
-    // Global best - separate cache lines for atomic operations
+    // Global best - fitness and position are updated together
+    // under bestMutex, so they can never disagree.
     alignas(CACHE_LINE) std::atomic<double> globalBestFitness;
     alignas(CACHE_LINE) Vector7D globalBestPosition;
-    alignas(CACHE_LINE) std::mutex bestMutex;
+    alignas(CACHE_LINE) mutable std::mutex bestMutex;
 
     static constexpr double W = 0.729;
     static constexpr double C1 = 1.49445;
@@ -345,20 +346,32 @@ public:
     }
 
     void updateGlobalBest(double fitness, const Vector7D& pos) {
-        double current = globalBestFitness.load(std::memory_order_relaxed);
-        while(fitness < current && !globalBestFitness.compare_exchange_weak(
-            current, fitness, std::memory_order_release, std::memory_order_relaxed)) {}
-
-        if(fitness < current) {
-            std::lock_guard<std::mutex> lock(bestMutex);
-            if(fitness < globalBestFitness.load(std::memory_order_acquire)) {
-                globalBestPosition = pos;
-            }
+        // Fitness and position are updated together under one
+        // lock, so they can never disagree. The old code set the
+        // fitness with a lock-free CAS and stored the position
+        // under a separate check (fitness < globalBestFitness) —
+        // after a winning CAS the fitness already equalled the
+        // new best, so that check was always false and the
+        // position was never stored: Best improved while Pos
+        // stayed at [0, 0, ...].
+        std::lock_guard<std::mutex> lock(bestMutex);
+        if(fitness < globalBestFitness.load(std::memory_order_relaxed)) {
+            globalBestFitness.store(fitness, std::memory_order_relaxed);
+            globalBestPosition = pos;
         }
     }
 
     void step() {
-        pool.parallelFor(0, swarm.size(), [this](size_t i) {
+        // Snapshot the best position once per step under the
+        // lock, so every worker thread reads the same position
+        // and no thread reads it while updateGlobalBest writes it.
+        Vector7D bestSnapshot;
+        {
+            std::lock_guard<std::mutex> lock(bestMutex);
+            bestSnapshot = globalBestPosition;
+        }
+
+        pool.parallelFor(0, swarm.size(), [this, &bestSnapshot](size_t i) {
             auto& p = swarm[i];
             std::mt19937 rng(std::random_device{}() + i);
             std::uniform_real_distribution<double> r(0.0, 1.0);
@@ -370,7 +383,7 @@ public:
 
                 p.velocity.data[d] = W * p.velocity.data[d] +
                                     C1 * r1 * (p.bestPosition.data[d] - p.position.data[d]) +
-                                    C2 * r2 * (globalBestPosition.data[d] - p.position.data[d]);
+                                    C2 * r2 * (bestSnapshot.data[d] - p.position.data[d]);
 
                 p.velocity.data[d] = std::clamp(p.velocity.data[d], -0.5, 0.5);
                 p.position.data[d] += p.velocity.data[d];
@@ -387,7 +400,10 @@ public:
     }
 
     size_t swarmSize() const { return swarm.size(); }
-    Vector7D getGlobalBest() const { return globalBestPosition; }
+    Vector7D getGlobalBest() const {
+        std::lock_guard<std::mutex> lock(bestMutex);
+        return globalBestPosition;
+    }
     double getBestFitness() const { return globalBestFitness.load(); }
 };
 
@@ -499,12 +515,16 @@ public:
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - startTime).count();
 
+        // One snapshot, so both coordinates come from the same
+        // best position instead of two separate reads.
+        Vector7D best = pso->getGlobalBest();
+
         std::cout << "[" << std::setw(20) << id << "] "
                   << "Iter: " << std::setw(8) << iterations.load()
                   << " | Best: " << std::setw(10) << std::fixed << std::setprecision(6)
                   << pso->getBestFitness()
-                  << " | Pos: [" << std::setprecision(2) << pso->getGlobalBest().data[0]
-                  << ", " << pso->getGlobalBest().data[1] << "...]"
+                  << " | Pos: [" << std::setprecision(2) << best.data[0]
+                  << ", " << best.data[1] << "...]"
                   << " | Uptime: " << elapsed << "s\n";
     }
 
